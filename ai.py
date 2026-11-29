@@ -325,13 +325,6 @@ with st.sidebar:
     st.header("⚙️ Controls")
     uploaded = st.file_uploader("Upload any CSV file", type=["csv"])
     
-    api_key_override = st.text_input(
-        "🔑 Gemini API Key",
-        value=st.secrets.get("GEMINI_API_KEY", ""),
-        type="password",
-        help="Paste a new API key here to immediately bypass daily quota limits.",
-    )
-    
     model_choice = st.selectbox(
         "🤖 AI Model",
         options=["gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.8-flash"],
@@ -379,7 +372,7 @@ if df.empty:
 # Build dataset summary
 info = build_summary(df)
 data_context = build_data_context(df, info)
-api_key = api_key_override.strip() if api_key_override else st.secrets.get("GEMINI_API_KEY", "")
+api_key = st.secrets.get("GEMINI_API_KEY", "")
 
 # Header & Top Metrics
 st.title(f"📊 Dataset: {uploaded.name}")
@@ -461,7 +454,7 @@ with tab_insights:
                             st.warning(
                                 "🛑 **Daily Free Quota Limit Reached (20 requests/day).**\n\n"
                                 "This API key has reached Google's 20-request daily limit.\n\n"
-                                "👉 **To continue right now:** Open [Google AI Studio](https://aistudio.google.com/), click **Create API Key in a new project**, and paste the new key in the **🔑 Gemini API Key** box in the sidebar!"
+                                "👉 **To continue right now:** Open [Google AI Studio](https://aistudio.google.com/), click **Create API Key in a new project**, and update your `.streamlit/secrets.toml` file."
                             )
                         elif "503" in err_str or "UNAVAILABLE" in err_str:
                             st.warning("⏳ Google's Gemini servers are currently experiencing high demand. Please wait a few moments and click again.")
@@ -524,7 +517,7 @@ with tab_charts:
                     if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                         st.warning(
                             "🛑 **Daily Free Quota Limit Reached (20 requests/day).**\n\n"
-                            "Paste a new key from [Google AI Studio](https://aistudio.google.com/) into the sidebar to continue."
+                            "Update `.streamlit/secrets.toml` with a new key from [Google AI Studio](https://aistudio.google.com/) to continue."
                         )
                     elif "503" in err_str or "UNAVAILABLE" in err_str:
                         st.warning("⏳ Google's Gemini servers are currently experiencing high demand. Please wait a few moments and click again.")
@@ -573,7 +566,7 @@ with tab_chat:
                         if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                             st.warning(
                                 "🛑 **Daily Free Quota Limit Reached (20 requests/day).**\n\n"
-                                "Paste a new key from [Google AI Studio](https://aistudio.google.com/) into the sidebar to continue."
+                                "Update `.streamlit/secrets.toml` with a new key from [Google AI Studio](https://aistudio.google.com/) to continue."
                             )
                         elif "503" in err_str or "UNAVAILABLE" in err_str:
                             st.warning("⏳ Google's Gemini servers are currently experiencing high demand. Please wait a few moments and ask again.")
