@@ -22,12 +22,13 @@ st.set_page_config(
 # ==============================================================================
 # Helper Functions: Data Processing & Summarization
 # ==============================================================================
-def get_gemini_client():
+def get_gemini_client(api_key=None):
     """
-    Initializes and returns the Google GenAI client using the API key
-    stored securely in Streamlit secrets (.streamlit/secrets.toml).
+    Initializes and returns the Google GenAI client using the provided API key
+    or the key stored in Streamlit secrets (.streamlit/secrets.toml).
     """
-    api_key = st.secrets.get("GEMINI_API_KEY", None)
+    if not api_key:
+        api_key = st.secrets.get("GEMINI_API_KEY", None)
     if not api_key:
         return None
     try:
@@ -139,61 +140,33 @@ def clean_json_response(raw_text: str) -> str:
 
 
 # ==============================================================================
-# Cached Gemini API Calls with Resilient Fallback & Speed Optimization
+# Resilient Multi-Model Gemini Caller
 # ==============================================================================
-def generate_with_fallback(client, contents, primary_model=MODEL):
+def generate_content_resilient(client, contents, preferred_model=MODEL) -> str:
     """
-    Attempts generation with the primary model, optimizing for fast response
-    by disabling reasoning latency (thinking_budget=0) and falling back
-    to gemini-2.0-flash / gemini-1.5-flash if needed.
+    Attempts generation with the preferred model. If Google's servers return
+    a 503 (high demand overload) or 404, it immediately switches to alternative
+    active models (gemini-2.0-flash, gemini-2.5-flash, gemini-3.8-flash) so
+    the user is never blocked by temporary Google server traffic spikes.
     """
-    candidates = [
-        primary_model,
-        "gemini-2.0-flash",
-        "gemini-1.5-flash",
-    ]
+    candidates = [preferred_model, "gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.8-flash"]
     candidates = list(dict.fromkeys(candidates))
-
-    # Fast config: disable extended thinking latency for near-instant responses
-    fast_config = None
-    try:
-        from google.genai import types
-        fast_config = types.GenerateContentConfig(
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
-            max_output_tokens=1000,
-        )
-    except Exception:
-        fast_config = None
 
     last_error = None
     for model_name in candidates:
-        configs_to_try = [fast_config, None] if fast_config else [None]
-        for cfg in configs_to_try:
-            try:
-                if cfg:
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=contents,
-                        config=cfg,
-                    )
-                else:
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=contents,
-                    )
-                return response.text
-            except Exception as e:
-                last_error = e
-                err_text = str(e)
-                # If model is deprecated or not found, jump to next candidate
-                if "404" in err_text or "NOT_FOUND" in err_text:
-                    break
-                # If temporary 503 spike, wait briefly and retry
-                if "503" in err_text or "UNAVAILABLE" in err_text:
-                    time.sleep(1.0)
-                    continue
-                # If config issue, will retry with None config on next loop iteration
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+            )
+            return response.text
+        except Exception as e:
+            last_error = e
+            err_text = str(e)
+            # If temporary 503 spike or 404, smoothly hop to the next model
+            if "503" in err_text or "UNAVAILABLE" in err_text or "404" in err_text or "NOT_FOUND" in err_text:
                 continue
+            raise e
 
     raise last_error
 
@@ -219,7 +192,7 @@ Provide a concise, high-impact analytical summary:
 
 Be direct, punchy, and format with clear bullet points. Avoid preamble or filler text.
 """
-    return generate_with_fallback(client, prompt, primary_model=model_name)
+    return generate_content_resilient(client, prompt, preferred_model=model_name)
 
 
 @st.cache_data(show_spinner=False)
@@ -256,7 +229,7 @@ Rules:
 2. If numeric columns are missing, only suggest count-based bar, histogram, or pie charts on categorical columns.
 3. Keep reasons concise and actionable.
 """
-    return generate_with_fallback(client, prompt, primary_model=model_name)
+    return generate_content_resilient(client, prompt, preferred_model=model_name)
 
 
 def answer_data_question(client, model_name: str, question: str, data_context: str, chat_history: list):
@@ -286,7 +259,7 @@ Your instructions:
 User Question: {question}
 """
 
-    return generate_with_fallback(client, [system_prompt, user_prompt], primary_model=model_name)
+    return generate_content_resilient(client, [system_prompt, user_prompt], preferred_model=model_name)
 
 
 def render_suggested_charts(df: pd.DataFrame, suggestions: list):
@@ -352,6 +325,20 @@ with st.sidebar:
     st.header("⚙️ Controls")
     uploaded = st.file_uploader("Upload any CSV file", type=["csv"])
     
+    api_key_override = st.text_input(
+        "🔑 Gemini API Key",
+        value=st.secrets.get("GEMINI_API_KEY", ""),
+        type="password",
+        help="Paste a new API key here to immediately bypass daily quota limits.",
+    )
+    
+    model_choice = st.selectbox(
+        "🤖 AI Model",
+        options=["gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.8-flash"],
+        index=0,
+        help="Select the AI model. If Google reports high demand on one, switch here.",
+    )
+    
     st.markdown("---")
     st.markdown("### 💡 About")
     st.caption(
@@ -392,7 +379,7 @@ if df.empty:
 # Build dataset summary
 info = build_summary(df)
 data_context = build_data_context(df, info)
-api_key = st.secrets.get("GEMINI_API_KEY", "")
+api_key = api_key_override.strip() if api_key_override else st.secrets.get("GEMINI_API_KEY", "")
 
 # Header & Top Metrics
 st.title(f"📊 Dataset: {uploaded.name}")
@@ -462,12 +449,24 @@ with tab_insights:
         
         if generate_clicked or "ai_insights_text" in st.session_state:
             if generate_clicked:
+                st.session_state.pop("ai_insights_text", None)
+                generate_insights_cached.clear()
                 with st.spinner("Analyzing dataset patterns and synthesizing insights with Gemini..."):
                     try:
-                        insights = generate_insights_cached(data_context, MODEL, api_key)
+                        insights = generate_insights_cached(data_context, model_choice, api_key)
                         st.session_state["ai_insights_text"] = insights
                     except Exception as err:
-                        st.error(f"Failed to generate insights: {err}")
+                        err_str = str(err)
+                        if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                            st.warning(
+                                "🛑 **Daily Free Quota Limit Reached (20 requests/day).**\n\n"
+                                "This API key has reached Google's 20-request daily limit.\n\n"
+                                "👉 **To continue right now:** Open [Google AI Studio](https://aistudio.google.com/), click **Create API Key in a new project**, and paste the new key in the **🔑 Gemini API Key** box in the sidebar!"
+                            )
+                        elif "503" in err_str or "UNAVAILABLE" in err_str:
+                            st.warning("⏳ Google's Gemini servers are currently experiencing high demand. Please wait a few moments and click again.")
+                        else:
+                            st.error(f"Failed to generate insights: {err}")
 
             if "ai_insights_text" in st.session_state:
                 current_insights = st.session_state["ai_insights_text"]
@@ -504,11 +503,13 @@ with tab_charts:
         st.warning("⚠️ Please configure `GEMINI_API_KEY` in `.streamlit/secrets.toml` to generate charts.")
     else:
         if st.button("🎨 Suggest & Render Charts", type="primary"):
+            st.session_state.pop("chart_suggestions", None)
+            get_chart_suggestions_cached.clear()
             with st.spinner("Generating chart suggestions with Gemini..."):
                 try:
                     columns_str = str(dict(df.dtypes.astype(str)))
                     sample_str = df.head(5).to_csv(index=False)
-                    raw_suggestions = get_chart_suggestions_cached(columns_str, sample_str, MODEL, api_key)
+                    raw_suggestions = get_chart_suggestions_cached(columns_str, sample_str, model_choice, api_key)
                     cleaned_json = clean_json_response(raw_suggestions)
                     parsed = json.loads(cleaned_json)
 
@@ -519,7 +520,16 @@ with tab_charts:
                 except json.JSONDecodeError as jde:
                     st.error(f"Failed to parse chart suggestions JSON: {jde}")
                 except Exception as err:
-                    st.error(f"API Error generating charts: {err}")
+                    err_str = str(err)
+                    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                        st.warning(
+                            "🛑 **Daily Free Quota Limit Reached (20 requests/day).**\n\n"
+                            "Paste a new key from [Google AI Studio](https://aistudio.google.com/) into the sidebar to continue."
+                        )
+                    elif "503" in err_str or "UNAVAILABLE" in err_str:
+                        st.warning("⏳ Google's Gemini servers are currently experiencing high demand. Please wait a few moments and click again.")
+                    else:
+                        st.error(f"API Error generating charts: {err}")
 
         if "chart_suggestions" in st.session_state:
             st.divider()
@@ -532,7 +542,7 @@ with tab_chat:
     st.subheader("💬 Chat With Your Data")
     st.caption("Ask questions about this dataset in plain English. Multi-turn conversation is preserved.")
 
-    client = get_gemini_client()
+    client = get_gemini_client(api_key)
     if not client:
         st.info("⚠️ Add your Gemini API key to `.streamlit/secrets.toml` to enable data chat.")
     else:
@@ -551,7 +561,7 @@ with tab_chat:
                     try:
                         answer = answer_data_question(
                             client=client,
-                            model_name=MODEL,
+                            model_name=model_choice,
                             question=question,
                             data_context=data_context,
                             chat_history=st.session_state["chat_messages"],
@@ -559,4 +569,13 @@ with tab_chat:
                         st.markdown(answer)
                         st.session_state["chat_messages"].append({"role": "assistant", "content": answer})
                     except Exception as err:
-                        st.error(f"Error answering question: {err}")
+                        err_str = str(err)
+                        if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                            st.warning(
+                                "🛑 **Daily Free Quota Limit Reached (20 requests/day).**\n\n"
+                                "Paste a new key from [Google AI Studio](https://aistudio.google.com/) into the sidebar to continue."
+                            )
+                        elif "503" in err_str or "UNAVAILABLE" in err_str:
+                            st.warning("⏳ Google's Gemini servers are currently experiencing high demand. Please wait a few moments and ask again.")
+                        else:
+                            st.error(f"Error answering question: {err}")
